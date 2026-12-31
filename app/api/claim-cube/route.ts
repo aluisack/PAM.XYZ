@@ -1,73 +1,53 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 
-// Cliente con Service Role para ejecutar operaciones seguras de reclamación
-// (Asegúrate de tener estas variables en tu .env.local y en Vercel)
-const supabaseAdmin = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!
-);
-
-export async function POST(request: Request) {
+export async function POST(req: NextRequest) {
   try {
-    // 1. Obtener el token del usuario autenticado desde el header Authorization
-    const authHeader = request.headers.get('authorization');
-    if (!authHeader?.startsWith('Bearer ')) {
-      return NextResponse.json(
-        { error: 'No autorizado. Inicia sesión para reclamar tu cubo.' },
-        { status: 401 }
-      );
+    const authHeader = req.headers.get('authorization');
+    const token = authHeader?.replace('Bearer ', '').trim();
+
+    if (!token) {
+      return NextResponse.json({ error: 'Sesión no válida. Inicia sesión.' }, { status: 401 });
     }
 
-    const token = authHeader.replace('Bearer ', '');
-    const {
-      data: { user },
-      error: authError,
-    } = await supabaseAdmin.auth.getUser(token);
+    const { code, nickname } = await req.json();
+    const cleanCode = String(code || '').trim().toUpperCase();
 
-    if (authError || !user) {
-      return NextResponse.json(
-        { error: 'Sesión inválida o expirada.' },
-        { status: 401 }
-      );
+    if (!cleanCode) {
+      return NextResponse.json({ error: 'Código vacío.' }, { status: 400 });
     }
 
-    // 2. Leer y validar el cuerpo de la petición
-    const body = await request.json();
-    const rawCode = typeof body?.code === 'string' ? body.code.trim().toUpperCase() : '';
-    const nickname =
-      typeof body?.nickname === 'string' && body.nickname.trim().length > 0
-        ? body.nickname.trim().slice(0, 40)
-        : null;
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
+    const supabaseKey =
+      process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
 
-    if (!rawCode) {
-      return NextResponse.json(
-        { error: 'Falta el código del cubo.' },
-        { status: 400 }
-      );
+    // Pasar el token del usuario para que las políticas RLS "to authenticated" se cumplan
+    const supabase = createClient(supabaseUrl, supabaseKey, {
+      global: {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+    });
+
+    // 1. Verificar usuario
+    const { data: userData, error: userErr } = await supabase.auth.getUser(token);
+    if (userErr || !userData?.user) {
+      return NextResponse.json({ error: 'No se pudo validar tu sesión.' }, { status: 401 });
     }
 
-    // 3. Buscar el cubo físico y los datos de su especie
-    const { data: cube, error: cubeError } = await supabaseAdmin
+    // 2. Buscar el cubo
+    const { data: cube, error: cubeErr } = await supabase
       .from('pam_cubes')
-      .select(`
-        id,
-        code,
-        is_claimed,
-        species:species_id (
-          id,
-          slug,
-          common_name,
-          scientific_name,
-          nom059_status,
-          live_feed_url,
-          habitat_summary
-        )
-      `)
-      .eq('code', rawCode)
-      .single();
+      .select('id, code, is_claimed, species_id, species:species_id(id, slug, common_name)')
+      .eq('code', cleanCode)
+      .maybeSingle();
 
-    if (cubeError || !cube) {
+    if (cubeErr) {
+      return NextResponse.json({ error: `Error de BD: ${cubeErr.message}` }, { status: 500 });
+    }
+
+    if (!cube) {
       return NextResponse.json(
         { error: 'Código no encontrado. Verifica el código grabado en tu cubo PAM.' },
         { status: 404 }
@@ -81,62 +61,30 @@ export async function POST(request: Request) {
       );
     }
 
-    // 4. Marcar el cubo como reclamado de forma atómica (evita doble reclamación)
-    const { data: updatedCube, error: updateError } = await supabaseAdmin
+    // 3. Registrar en user_animals
+    const { error: insertErr } = await supabase.from('user_animals').insert({
+      user_id: userData.user.id,
+      cube_id: cube.id,
+      nickname: nickname || null,
+    });
+
+    if (insertErr) {
+      return NextResponse.json({ error: `Error al registrar: ${insertErr.message}` }, { status: 500 });
+    }
+
+    // 4. Marcar cubo como reclamado
+    const { error: updateErr } = await supabase
       .from('pam_cubes')
       .update({ is_claimed: true })
-      .eq('id', cube.id)
-      .eq('is_claimed', false)
-      .select('id')
-      .single();
+      .eq('id', cube.id);
 
-    if (updateError || !updatedCube) {
-      return NextResponse.json(
-        { error: 'El cubo ya está siendo reclamado o hubo un conflicto. Intenta de nuevo.' },
-        { status: 409 }
-      );
+    if (updateErr) {
+      return NextResponse.json({ error: `Error al actualizar cubo: ${updateErr.message}` }, { status: 500 });
     }
 
-    // 5. Registrar el animal en la cuenta del usuario
-    const { data: userAnimal, error: insertError } = await supabaseAdmin
-      .from('user_animals')
-      .insert({
-        user_id: user.id,
-        cube_id: cube.id,
-        nickname,
-        level: 1,
-        xp: 0,
-      })
-      .select()
-      .single();
-
-    if (insertError) {
-      // Revertir estado del cubo si falla la inserción
-      await supabaseAdmin
-        .from('pam_cubes')
-        .update({ is_claimed: false })
-        .eq('id', cube.id);
-
-      return NextResponse.json(
-        { error: 'No se pudo activar el animal en tu cuenta.' },
-        { status: 500 }
-      );
-    }
-
-    // 6. Responder con los datos listos para redirigir a /animal/[slug]
-    return NextResponse.json(
-      {
-        message: 'Cubo activado correctamente.',
-        animal: userAnimal,
-        species: cube.species,
-      },
-      { status: 201 }
-    );
-  } catch (err) {
-    console.error('Error en /api/claim-cube:', err);
-    return NextResponse.json(
-      { error: 'Error interno del servidor.' },
-      { status: 500 }
-    );
+    const species = Array.isArray(cube.species) ? cube.species[0] : cube.species;
+    return NextResponse.json({ ok: true, species });
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message || 'Error interno.' }, { status: 500 });
   }
 }
